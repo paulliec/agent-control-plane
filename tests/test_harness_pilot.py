@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -1587,3 +1588,164 @@ def test_the_verdict_lists_every_manual_criterion_even_if_the_review_omitted_one
     assert result["manual_criteria_for_human"][2]["reviewer"] == "omitted"
     assert result["ready_for_human"] is False
     assert "reviewer omitted manual criterion M3" in result["problems"]
+
+
+# --- P0 run 46273138275: workflow integration --------------------------------------------
+
+ARTIFACT_ACTIONS = ("actions/upload-artifact@", "actions/download-artifact@")
+
+
+def artifact_paths(wf: dict[str, Any]) -> list[tuple[str, str]]:
+    return [
+        (job, line.strip())
+        for job, spec in wf["jobs"].items()
+        for step in spec["steps"]
+        if str(step.get("uses", "")).startswith(ARTIFACT_ACTIONS)
+        for line in str(step["with"]["path"]).splitlines()
+        if line.strip()
+    ]
+
+
+def test_artifact_paths_are_absolute_under_runner_temp(wf: dict[str, Any]) -> None:
+    """upload-artifact refuses any path with a '.' or '..' segment; P0's
+    `${{ github.workspace }}/../pilot-out` failed the agent job."""
+    paths = artifact_paths(wf)
+    assert len(paths) >= 12
+    for job, path in paths:
+        assert path.startswith("${{ runner.temp }}/pilot-"), (job, path)
+        assert not {".", ".."} & set(path.split("/")), (job, path)
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "github.workspace }}/.." not in text
+    # the runner context doesn't exist at workflow level: a value there would be empty
+    assert not any("runner." in str(v) for v in wf.get("env", {}).values())
+    for job, spec in wf["jobs"].items():
+        for step in spec["steps"]:
+            run = str(step.get("run", ""))
+            for flag in ("--out", "--evidence", "--wheels"):
+                for arg in re.findall(rf"{flag} (\S+)", run):
+                    assert arg.startswith('"$RUNNER_TEMP/pilot-'), (job, flag, arg)
+
+
+def test_stage_outputs_are_exactly_what_the_workflow_reads(wf: dict[str, Any]) -> None:
+    for job, spec in wf["jobs"].items():
+        read = set()
+        for value in (spec.get("outputs") or {}).values():
+            read |= set(re.findall(r"steps\.\w+\.outputs\.(\w+)", value))
+        assert read == set(pilot.STAGE_OUTPUTS[job]), job
+    # and nothing downstream reads an output a job doesn't declare
+    text = WORKFLOW.read_text(encoding="utf-8")
+    for job, key in re.findall(r"needs\.(\w+)\.outputs\.(\w+)", text):
+        assert key in (wf["jobs"][job].get("outputs") or {}), (job, key)
+
+
+FILE_COMMAND = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*=[^\r\n]*")
+
+
+def file_commands(path: Path) -> dict[str, str]:
+    """GITHUB_OUTPUT as the runner reads it: `name=value` lines (the `<<DELIM`
+    form is never used here, so any other line is the runner's 'Invalid format')."""
+    lines = path.read_text(encoding="utf-8").split("\n")
+    assert lines[-1] == ""
+    out = {}
+    for line in lines[:-1]:
+        assert FILE_COMMAND.fullmatch(line), f"Invalid format {line!r}"
+        k, v = line.split("=", 1)
+        out[k] = v
+    return out
+
+
+@pytest.mark.parametrize("stage", sorted(pilot.STAGE_OUTPUTS))
+def test_each_stage_writes_only_valid_declared_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    out = tmp_path / "github_output"
+    out.touch()
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    values: dict[str, Any] = {k: "a" * 40 for k in pilot.STAGE_OUTPUTS[stage]}
+    values |= {k: True for k in ("ok", "accepted") if k in values}
+    values |= {"issue": 11} if "issue" in values else {}
+    # what main() also has in hand and must never write: the multi-line ledger
+    # body that broke P0's account job, and lists
+    values |= {"recorded": ledger.account("1", "1", None, "not_run"), "problems": ["x\ny"]}
+    pilot._outputs(stage, values)
+    assert file_commands(out).keys() == set(pilot.STAGE_OUTPUTS[stage])
+
+
+def test_booleans_are_written_as_workflow_strings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    pilot._outputs("check", {"ok": True, "tip": "c" * 40})
+    pilot._outputs("review", {"accepted": False, "summary_sha256": ""})
+    assert file_commands(out) == {"ok": "true", "tip": "c" * 40, "accepted": "false",
+                                  "summary_sha256": ""}  # fmt: skip
+
+
+@pytest.mark.parametrize("value", ["a\nb", "x\r", "ok\nstatus=committed", "a b", "x=y", "${{ }}"])
+def test_a_declared_output_that_is_not_one_plain_token_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    out = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    with pytest.raises(pilot.PilotError, match="single plain token"):
+        pilot._outputs("agent", {"status": value})
+    assert not out.exists()  # nothing partial is written
+
+
+def test_the_account_stage_settles_without_a_step_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The P0 failure end to end through main(): the ledger body is multi-line,
+    and it is posted, but it never reaches GITHUB_OUTPUT."""
+    out = tmp_path / "github_output"
+    out.touch()
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    gh = FakeGitHub("")
+    monkeypatch.setattr(pilot.Run, "from_env", classmethod(lambda cls: run_for("a" * 40)))
+    monkeypatch.setattr(pilot, "GhCli", lambda: gh)
+    ev = tmp_path / "ev"
+    ev.mkdir()
+    code = pilot.main(["account", "--evidence", str(ev), "--review-result", "skipped",
+                       "--expect", "implementer-summary.json=" + "d" * 64])  # fmt: skip
+    assert code == 0
+    assert out.read_text(encoding="utf-8") == ""
+    assert [r.kind for r in ledger.parse(gh.posted)] == ["account"]
+
+
+def test_a_missing_agent_artifact_fails_closed_downstream(tmp_path: Path) -> None:
+    """What P0 saw after the upload failed: agent recorded digests, but no
+    artifact reached account or verdict. The cost counts in full and the
+    verdict refuses; neither trusts a summary it can't bind."""
+    ev = tmp_path / "ev"
+    ev.mkdir()  # download-artifact found nothing
+    expected = {"agent.json": "a" * 64, "implementer-summary.json": "d" * 64}
+    data = recorded(ev, {"implementer-summary.json": "d" * 64}, review_result="skipped")
+    assert (data["implementer_cost_usd"], data["reviewer_cost_usd"]) == (None, "not_run")
+    with pytest.raises(pilot.PilotError, match=r"agent\.json is missing"):
+        pilot.verdict(
+            ev, expected | {"gate-check.json": "", "criteria.json": "", "review.json": ""}
+        )
+
+
+def test_issues_are_decoded_as_utf8_whatever_the_host_locale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The contract's em dash, read through a cp1252 default, broke the digest
+    match in the Windows preflight."""
+    body = "### Goal\n\n166 events — and 20 violations\n"
+    issue = {
+        "number": 3, "state": "OPEN", "body": body, "lastEditedAt": None,
+        "author": {"login": OWNER}, "labels": {"nodes": []}, "timelineItems": {"nodes": []},
+    }  # fmt: skip
+    graphql = json.dumps({"data": {"repository": {"issue": issue}}}, ensure_ascii=False)
+    calls: list[str | None] = []
+
+    def gh(cmd: list[str], **kw: Any) -> SimpleNamespace:
+        calls.append(kw.get("encoding"))
+        raw = ("paulliec/x\n" if "view" in cmd else graphql).encode("utf-8")
+        return SimpleNamespace(stdout=raw.decode(kw.get("encoding") or "cp1252", "replace"))
+
+    monkeypatch.setattr("scripts.harness.contract.subprocess.run", gh)
+    assert contract.fetch_issue(3)["body"] == body
+    assert calls == ["utf-8", "utf-8"]

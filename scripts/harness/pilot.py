@@ -816,13 +816,36 @@ def verdict(
     }
 
 
-def _outputs(values: dict[str, Any]) -> None:
+# What each stage hands to later jobs: exactly the step outputs agent-pilot.yml
+# reads. Nothing else goes to GITHUB_OUTPUT: a multi-line value there is a
+# file-command error at best (P0, run 46273138275) and an injected output at worst.
+STAGE_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "authorize": ("issue", "contract_sha256"),
+    "agent": ("status", "tip", "bundle_sha256", "summary_sha256", "agent_sha256"),
+    "check": ("ok", "tip", "bundle_sha256", "gate_sha256", "diff_sha256"),
+    "criteria": ("ok", "criteria_sha256"),
+    "review": ("accepted", "review_sha256", "summary_sha256"),
+    "account": (),
+    "verdict": (),
+}
+OUTPUT_VALUE = re.compile(r"[A-Za-z0-9_-]*")
+
+
+def _outputs(stage: str, values: dict[str, Any]) -> None:
+    lines = []
+    for k in STAGE_OUTPUTS[stage]:
+        if k not in values:
+            continue
+        v = values[k]
+        # workflow conditions compare strings: write booleans as true/false
+        s = str(v).lower() if isinstance(v, bool) else str(v)
+        if not OUTPUT_VALUE.fullmatch(s):
+            raise PilotError([f"stage output {k!r} is not a single plain token"])
+        lines.append(f"{k}={s}\n")
     path = os.environ.get("GITHUB_OUTPUT")
-    if path:
+    if path and lines:
         with open(path, "a", encoding="utf-8") as f:
-            for k, v in values.items():
-                # workflow conditions compare strings: write booleans as true/false
-                f.write(f"{k}={str(v).lower() if isinstance(v, bool) else v}\n")
+            f.writelines(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -900,14 +923,13 @@ def main(argv: list[str] | None = None) -> int:
                 review_result=args.review_result,
                 contract_path=args.contract,
             )
+        _outputs(args.stage, res)
     except (PilotError, gate.GateError, ledger.LedgerError, contract.ContractError, KeyError) as e:
         print(json.dumps({"ok": False, "error": str(e)}, indent=2))
         return 1
     except subprocess.CalledProcessError as e:
         print(json.dumps({"ok": False, "error": f"command failed: {e.cmd!r}"}, indent=2))
         return 1
-    flat = {k: v for k, v in res.items() if isinstance(v, str | int | float | bool)}
-    _outputs(flat)
     print(json.dumps(res, indent=2, default=str))
     ok = res.get("ok", res.get("accepted", res.get("ready_for_human", True)))
     return 0 if ok is not False else 1
