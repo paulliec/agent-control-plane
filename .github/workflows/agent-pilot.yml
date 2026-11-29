@@ -26,10 +26,12 @@ concurrency:
   group: acp-pilot
   cancel-in-progress: false
 
+# Outputs and evidence live under the runner's temp dir: absolute, outside the
+# trusted checkout, and fresh per job. upload-artifact rejects '..' in a path,
+# and the runner context isn't available at workflow level, so each use spells
+# it out: $RUNNER_TEMP in shell, runner.temp in `with:`.
 env:
   CONTRACT: docs/harness/pilot-demo-counts.md
-  OUT: ${{ github.workspace }}/../pilot-out
-  EVIDENCE: ${{ github.workspace }}/../pilot-evidence
 
 jobs:
   authorize:
@@ -83,7 +85,7 @@ jobs:
         if: startsWith(github.ref, 'refs/heads/pilot/')
         run: npm install -g @anthropic-ai/claude-code@2.1.325
       - id: agent
-        run: python -m scripts.harness.pilot agent --contract "$CONTRACT" --out "$OUT"
+        run: python -m scripts.harness.pilot agent --contract "$CONTRACT" --out "$RUNNER_TEMP/pilot-out"
         env:
           GH_TOKEN: ${{ github.token }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -93,9 +95,9 @@ jobs:
         with:
           name: agent-${{ github.run_attempt }}
           path: |
-            ${{ env.OUT }}/agent.json
-            ${{ env.OUT }}/agent.bundle
-            ${{ env.OUT }}/implementer-summary.json
+            ${{ runner.temp }}/pilot-out/agent.json
+            ${{ runner.temp }}/pilot-out/agent.bundle
+            ${{ runner.temp }}/pilot-out/implementer-summary.json
           if-no-files-found: warn
           retention-days: 90
 
@@ -124,11 +126,11 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: agent-${{ github.run_attempt }}
-          path: ${{ env.EVIDENCE }}
+          path: ${{ runner.temp }}/pilot-evidence
       - id: check
         run: >-
           python -m scripts.harness.pilot check --contract "$CONTRACT"
-          --evidence "$EVIDENCE" --out "$OUT"
+          --evidence "$RUNNER_TEMP/pilot-evidence" --out "$RUNNER_TEMP/pilot-out"
           --expect "agent.bundle=${{ needs.agent.outputs.bundle_sha256 }}"
           --tip "${{ needs.agent.outputs.tip }}"
       - if: always()
@@ -136,8 +138,8 @@ jobs:
         with:
           name: check-${{ github.run_attempt }}
           path: |
-            ${{ env.OUT }}/gate-check.json
-            ${{ env.OUT }}/diff.patch
+            ${{ runner.temp }}/pilot-out/gate-check.json
+            ${{ runner.temp }}/pilot-out/diff.patch
           retention-days: 90
 
   criteria:
@@ -162,16 +164,16 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: agent-${{ github.run_attempt }}
-          path: ${{ env.EVIDENCE }}
+          path: ${{ runner.temp }}/pilot-evidence
       # trusted: dependencies come from the pinned base's pyproject, never the candidate's
       - name: Build offline wheelhouse
-        run: python -m pip wheel -q --wheel-dir "$OUT/wheels" ".[dev,dashboard]"
+        run: python -m pip wheel -q --wheel-dir "$RUNNER_TEMP/pilot-out/wheels" ".[dev,dashboard]"
       - name: Pull sandbox image (pinned digest)
         run: docker pull "$(python -c 'import tomllib;print(tomllib.load(open("harness.toml","rb"))["sandbox"]["image"])')"
       - id: criteria
         run: >-
           python -m scripts.harness.pilot criteria --contract "$CONTRACT"
-          --evidence "$EVIDENCE" --wheels "$OUT/wheels" --out "$OUT"
+          --evidence "$RUNNER_TEMP/pilot-evidence" --wheels "$RUNNER_TEMP/pilot-out/wheels" --out "$RUNNER_TEMP/pilot-out"
           --expect "agent.bundle=${{ needs.check.outputs.bundle_sha256 }}"
           --tip "${{ needs.check.outputs.tip }}"
         env:
@@ -180,7 +182,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: criteria-${{ github.run_attempt }}
-          path: ${{ env.OUT }}/criteria.json
+          path: ${{ runner.temp }}/pilot-out/criteria.json
           retention-days: 90
 
   review:
@@ -212,13 +214,13 @@ jobs:
         with:
           pattern: "{agent,check,criteria}-${{ github.run_attempt }}"
           merge-multiple: true
-          path: ${{ env.EVIDENCE }}
+          path: ${{ runner.temp }}/pilot-evidence
       # the implementer's transcript is in the evidence dir but never reaches the
       # reviewer: review() builds its prompt from the contract, diff and gate output only
       - id: review
         run: >-
           python -m scripts.harness.pilot review --contract "$CONTRACT"
-          --evidence "$EVIDENCE" --out "$OUT"
+          --evidence "$RUNNER_TEMP/pilot-evidence" --out "$RUNNER_TEMP/pilot-out"
           --expect "agent.bundle=${{ needs.check.outputs.bundle_sha256 }}"
           --expect "gate-check.json=${{ needs.check.outputs.gate_sha256 }}"
           --expect "diff.patch=${{ needs.check.outputs.diff_sha256 }}"
@@ -233,8 +235,8 @@ jobs:
         with:
           name: review-${{ github.run_attempt }}
           path: |
-            ${{ env.OUT }}/review.json
-            ${{ env.OUT }}/reviewer-summary.json
+            ${{ runner.temp }}/pilot-out/review.json
+            ${{ runner.temp }}/pilot-out/reviewer-summary.json
           if-no-files-found: warn
           retention-days: 90
 
@@ -261,10 +263,10 @@ jobs:
         with:
           pattern: "{agent,review}-${{ github.run_attempt }}"
           merge-multiple: true
-          path: ${{ env.EVIDENCE }}
+          path: ${{ runner.temp }}/pilot-evidence
       - run: >-
           python -m scripts.harness.pilot account --contract "$CONTRACT"
-          --evidence "$EVIDENCE" --review-result "${{ needs.review.result }}"
+          --evidence "$RUNNER_TEMP/pilot-evidence" --review-result "${{ needs.review.result }}"
           --expect "implementer-summary.json=${{ needs.agent.outputs.summary_sha256 }}"
           --expect "review.json=${{ needs.review.outputs.review_sha256 }}"
           --expect "reviewer-summary.json=${{ needs.review.outputs.summary_sha256 }}"
@@ -292,11 +294,11 @@ jobs:
         with:
           pattern: "*-${{ github.run_attempt }}"
           merge-multiple: true
-          path: ${{ env.EVIDENCE }}
+          path: ${{ runner.temp }}/pilot-evidence
       # shell: bash runs with pipefail, so tee can't hide a not-ready exit code
       - shell: bash
         run: >-
-          python -m scripts.harness.pilot verdict --evidence "$EVIDENCE"
+          python -m scripts.harness.pilot verdict --evidence "$RUNNER_TEMP/pilot-evidence"
           --expect "agent.json=${{ needs.agent.outputs.agent_sha256 }}"
           --expect "implementer-summary.json=${{ needs.agent.outputs.summary_sha256 }}"
           --expect "gate-check.json=${{ needs.check.outputs.gate_sha256 }}"

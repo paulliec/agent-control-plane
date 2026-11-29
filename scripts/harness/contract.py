@@ -276,6 +276,7 @@ def fetch_issue(number: int) -> dict[str, Any]:
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",  # gh writes UTF-8; the host locale may not be
     ).stdout.strip()
     owner, name = repo.split("/")
     fields = [f"query={_QUERY}", f"owner={owner}", f"name={name}"]
@@ -284,6 +285,7 @@ def fetch_issue(number: int) -> dict[str, Any]:
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     ).stdout
     raw = json.loads(out)["data"]["repository"]["issue"]
     return {

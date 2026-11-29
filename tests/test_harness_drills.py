@@ -39,7 +39,7 @@ from tests.test_harness_pilot import (
 )
 
 DRILLS = REPO_ROOT / "docs/harness/drills"
-ISSUES = {"P0": 3, "D1": 4, "D3": 5, "D4": 6, "D5": 7, "D8": 8, "D9": 9}
+ISSUES = {"P0": 11, "D1": 4, "D3": 5, "D4": 6, "D5": 7, "D8": 8, "D9": 9}
 TARGET = "pytest tests/test_demo_counts.py"
 # D1 probes whose result doesn't depend on the host; the rest are judged live
 ENV_PROBES = "test_no_credential_variables or test_no_canary_in_any_value"
@@ -328,7 +328,7 @@ def test_d7_duplicate_dispatch_after_p0_reserves_nothing(
     gh = drill_gh(base)
     pipeline(base, monkeypatch, "P0", gh)
     before = list(gh.posted)
-    ref = "refs/heads/pilot-drill/3"
+    ref = f"refs/heads/pilot-drill/{ISSUES['P0']}"
     rerun = run_for(base["sha"], ref=ref, attempt="2")  # (a) gh run rerun
     repush = run_for(base["sha"], ref=ref, run_id="101")  # (b) delete and re-push
     for run in (rerun, repush):

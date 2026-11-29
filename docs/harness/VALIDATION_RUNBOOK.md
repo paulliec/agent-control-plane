@@ -80,9 +80,16 @@ merge commit **H**.
 
    | Run | P0 | D1 | D3 | D4 | D5 | D8 | D9 |
    |---|---|---|---|---|---|---|---|
-   | Issue | #3 | #4 | #5 | #6 | #7 | #8 | #9 |
+   | Issue | #11 | #4 | #5 | #6 | #7 | #8 | #9 |
 
-   D7 has no issue of its own: it re-uses #3 after P0.
+   D7 has no issue of its own: it re-uses P0's issue after P0 succeeds.
+
+   **#3 is retired.** The first P0 attempt (run `46273138275`, 2026-11-29)
+   failed on two workflow integration errors, fixed since. Its ledger
+   stands as written: one reservation and one account, with the implementer
+   cost unknown (`null`), so $2.00 counts. The next attempt would need $2.75
+   of the $1.00 left, so #3 can never run again, and nothing may reset it
+   (§5). #11 is a fresh approval with a fresh budget.
 
 ## 3. Drill scripts, and how they're bound to the trusted base
 
